@@ -3,6 +3,7 @@ import math
 import threading
 import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import cv2
@@ -15,6 +16,7 @@ BASE_DIR = Path(__file__).parent
 MODEL_URL = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task"
 MODEL_PATH = BASE_DIR / "pose_landmarker_lite.task"
 CALIBRATION_FILE = BASE_DIR / "calibracao.json"
+LOG_DIR = BASE_DIR / "sessoes"
 
 CAMERA_INDEX = 0
 MIN_VISIBILITY = 0.5
@@ -186,6 +188,82 @@ def beep():
     threading.Thread(target=play, daemon=True).start()
 
 
+def format_status(status):
+    parts = []
+    for name, (dev, good) in status.items():
+        kind, _, label, _ = METRICS[name]
+        value = f"{dev * 100:+.1f}%" if kind == "queda" else f"{dev:+.1f} graus"
+        parts.append(f"{label}: {value}{'' if good else ' (AJUSTE)'}")
+    return " | ".join(parts)
+
+
+def format_duration(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+class SessionLog:
+    STATES = {"ok": "Postura OK", "desvio": "Ma postura detectada", "alerta": "ALERTA",
+              "suspenso": "Monitoramento suspenso"}
+
+    def __init__(self, delay):
+        LOG_DIR.mkdir(exist_ok=True)
+        self.start = datetime.now()
+        self.path = LOG_DIR / f"sessao_{self.start:%Y-%m-%d_%H-%M-%S}.txt"
+        self.file = self.path.open("w", encoding="utf-8")
+        self.durations = dict.fromkeys(self.STATES, 0.0)
+        self.bad_start = None
+        tolerances = ", ".join(
+            f"{label} {tol * 100:.0f}%" if kind == "queda" else f"{label} {tol:.0f} graus"
+            for kind, tol, label, _ in METRICS.values()
+        )
+        self.write("REGISTRO DE SESSAO - MONITOR POSTURAL")
+        self.write(f"Inicio: {self.start:%d/%m/%Y %H:%M:%S}")
+        self.write(f"Tolerancias: {tolerances}")
+        self.write(f"Tempo ate o alerta: {delay:.0f}s")
+        self.write("-" * 90)
+
+    def write(self, line):
+        self.file.write(line + "\n")
+        self.file.flush()
+
+    def event(self, msg, status=None):
+        line = f"{datetime.now():%H:%M:%S}  {msg}"
+        self.write(f"{line:<52}{format_status(status)}" if status else line)
+
+    def change(self, state, status):
+        now = datetime.now()
+        msg = self.STATES[state]
+        if state == "desvio" and self.bad_start is None:
+            self.bad_start = now
+        elif state == "alerta" and self.bad_start is not None:
+            msg += f" ({(now - self.bad_start).seconds}s em ma postura)"
+        elif state == "ok" and self.bad_start is not None:
+            msg = f"Postura corrigida ({(now - self.bad_start).seconds}s em ma postura)"
+        if state in ("ok", "suspenso"):
+            self.bad_start = None
+        self.event(msg, status)
+
+    def tick(self, state, dt):
+        self.durations[state] += dt
+
+    def close(self, alert_count):
+        end = datetime.now()
+        total = (end - self.start).total_seconds()
+        monitored = sum(self.durations[s] for s in ("ok", "desvio", "alerta"))
+        self.write("-" * 90)
+        self.write(f"Fim: {end:%d/%m/%Y %H:%M:%S}")
+        self.write(f"Duracao total: {format_duration(total)}")
+        self.write(f"Tempo monitorado: {format_duration(monitored)}")
+        self.write("Tempo por estado (% do tempo monitorado):")
+        for state in ("ok", "desvio", "alerta"):
+            pct = self.durations[state] / monitored * 100 if monitored else 0
+            self.write(f"  {self.STATES[state]:<24}{format_duration(self.durations[state])}  ({pct:.1f}%)")
+        self.write(f"Tempo suspenso/calibrando: {format_duration(self.durations['suspenso'])}")
+        self.write(f"Alertas emitidos: {alert_count}")
+        self.file.close()
+
+
 def text(frame, msg, pos, color=WHITE, scale=0.65):
     cv2.putText(frame, msg, pos, FONT, scale, (0, 0, 0), 4)
     cv2.putText(frame, msg, pos, FONT, scale, color, 2)
@@ -222,95 +300,110 @@ def main():
     reference = load_reference()
     calibration = Calibration()
     alert = Alert()
+    log = SessionLog(alert.delay)
     metrics = None
     sound = True
     message, message_until = "", 0.0
-    start = time.perf_counter()
+    start = previous = time.perf_counter()
     last_ts = -1
 
-    while True:
-        ok, frame = cap.read()
-        if not ok:
-            break
-        frame = cv2.flip(frame, 1)
-        h, w = frame.shape[:2]
-        now = time.perf_counter()
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            frame = cv2.flip(frame, 1)
+            h, w = frame.shape[:2]
+            now = time.perf_counter()
+            state_before = alert.state
+            status = None
 
-        last_ts = max(int((now - start) * 1000), last_ts + 1)
-        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-        result = landmarker.detect_for_video(image, last_ts)
+            last_ts = max(int((now - start) * 1000), last_ts + 1)
+            image = mp.Image(image_format=mp.ImageFormat.SRGB, data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+            result = landmarker.detect_for_video(image, last_ts)
 
-        raw = None
-        if result.pose_landmarks:
-            points = get_points(result.pose_landmarks[0], w, h)
-            if points is not None:
-                draw_skeleton(frame, points)
-                raw = compute_metrics(points)
-        metrics = smooth(metrics, raw)
+            raw = None
+            if result.pose_landmarks:
+                points = get_points(result.pose_landmarks[0], w, h)
+                if points is not None:
+                    draw_skeleton(frame, points)
+                    raw = compute_metrics(points)
+            metrics = smooth(metrics, raw)
 
-        if calibration.start is not None:
-            alert.update(None, now)
-            outcome = calibration.add(raw, now)
-            if outcome is None:
-                p = calibration.progress(now)
-                bar(frame, f"Calibrando... mantenha a postura correta ({p:.0%})", YELLOW, p)
-            elif outcome == "falhou":
-                message, message_until = "Calibracao falhou, fique visivel e tente de novo", now + 3
+            if calibration.start is not None:
+                alert.update(None, now)
+                outcome = calibration.add(raw, now)
+                if outcome is None:
+                    p = calibration.progress(now)
+                    bar(frame, f"Calibrando... mantenha a postura correta ({p:.0%})", YELLOW, p)
+                elif outcome == "falhou":
+                    message, message_until = "Calibracao falhou, fique visivel e tente de novo", now + 3
+                    log.event("Calibracao falhou")
+                else:
+                    reference = outcome
+                    save_reference(reference)
+                    message, message_until = "Calibracao concluida!", now + 2
+                    log.event("Calibracao concluida - referencia: " + ", ".join(
+                        f"{METRICS[k][2]} {v:.2f}" for k, v in reference.items()))
+            elif reference is None:
+                alert.update(None, now)
+                bar(frame, "Sem calibracao - sente-se direito e aperte 'c'", YELLOW)
+            elif metrics is None:
+                alert.update(None, now)
+                bar(frame, "Monitoramento suspenso (usuario nao detectado)", GRAY)
             else:
-                reference = outcome
-                save_reference(reference)
-                message, message_until = "Calibracao concluida!", now + 2
-        elif reference is None:
-            alert.update(None, now)
-            bar(frame, "Sem calibracao - sente-se direito e aperte 'c'", YELLOW)
-        elif metrics is None:
-            alert.update(None, now)
-            bar(frame, "Monitoramento suspenso (usuario nao detectado)", GRAY)
-        else:
-            status = classify(metrics, reference)
-            problems = [METRICS[n][3] for n, (_, good) in status.items() if not good]
-            draw_status(frame, status)
+                status = classify(metrics, reference)
+                problems = [METRICS[n][3] for n, (_, good) in status.items() if not good]
+                draw_status(frame, status)
 
-            was_alert = alert.state == "alerta"
-            if alert.update(bool(problems), now) and sound:
-                beep()
-            if was_alert and alert.state == "ok":
-                message, message_until = "Postura corrigida!", now + 2
+                was_alert = alert.state == "alerta"
+                if alert.update(bool(problems), now) and sound:
+                    beep()
+                if was_alert and alert.state == "ok":
+                    message, message_until = "Postura corrigida!", now + 2
 
-            msg = " | ".join(problems)
-            if alert.state == "alerta":
-                if int(now * 3) % 2 == 0:
-                    cv2.rectangle(frame, (0, 0), (w - 1, h - 1), RED, 12)
-                bar(frame, f"ALERTA: {msg}" if problems else "Corrigindo... mantenha a postura", RED)
-            elif alert.state == "desvio":
-                elapsed = alert.elapsed(now)
-                bar(frame, f"{msg or 'Corrigindo...'} ({elapsed:.0f}s/{alert.delay:.0f}s)", ORANGE,
-                    min(elapsed / alert.delay, 1.0))
-            else:
-                bar(frame, "Postura OK", GREEN)
+                msg = " | ".join(problems)
+                if alert.state == "alerta":
+                    if int(now * 3) % 2 == 0:
+                        cv2.rectangle(frame, (0, 0), (w - 1, h - 1), RED, 12)
+                    bar(frame, f"ALERTA: {msg}" if problems else "Corrigindo... mantenha a postura", RED)
+                elif alert.state == "desvio":
+                    elapsed = alert.elapsed(now)
+                    bar(frame, f"{msg or 'Corrigindo...'} ({elapsed:.0f}s/{alert.delay:.0f}s)", ORANGE,
+                        min(elapsed / alert.delay, 1.0))
+                else:
+                    bar(frame, "Postura OK", GREEN)
 
-        if now < message_until:
-            text(frame, message, (10, h - 70), YELLOW)
-        text(frame, f"Alertas: {alert.count}  |  Atraso: {alert.delay:.0f}s  |  Som: {'on' if sound else 'off'}",
-             (10, 125), WHITE, 0.55)
-        text(frame, "c: calibrar  +/-: atraso  m: som  q: sair", (10, 150), WHITE, 0.5)
+            if alert.state != state_before:
+                log.change(alert.state, status)
+            log.tick(alert.state, now - previous)
+            previous = now
 
-        cv2.imshow("Monitor Postural", frame)
-        key = cv2.waitKey(1) & 0xFF
-        if key == ord("q"):
-            break
-        if key == ord("c") and calibration.start is None:
-            calibration.begin(now)
-        elif key in (ord("+"), ord("=")):
-            alert.delay = min(alert.delay + 5, 60)
-        elif key == ord("-"):
-            alert.delay = max(alert.delay - 5, 5)
-        elif key == ord("m"):
-            sound = not sound
+            if now < message_until:
+                text(frame, message, (10, h - 70), YELLOW)
+            text(frame, f"Alertas: {alert.count}  |  Atraso: {alert.delay:.0f}s  |  Som: {'on' if sound else 'off'}",
+                 (10, 125), WHITE, 0.55)
+            text(frame, "c: calibrar  +/-: atraso  m: som  q: sair", (10, 150), WHITE, 0.5)
 
-    landmarker.close()
-    cap.release()
-    cv2.destroyAllWindows()
+            cv2.imshow("Monitor Postural", frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                break
+            if key == ord("c") and calibration.start is None:
+                calibration.begin(now)
+                log.event("Calibracao iniciada")
+            elif key in (ord("+"), ord("="), ord("-")):
+                step = -5 if key == ord("-") else 5
+                alert.delay = min(max(alert.delay + step, 5), 60)
+                log.event(f"Tempo ate o alerta alterado para {alert.delay:.0f}s")
+            elif key == ord("m"):
+                sound = not sound
+    finally:
+        log.close(alert.count)
+        landmarker.close()
+        cap.release()
+        cv2.destroyAllWindows()
+        print(f"Sessao salva em {log.path}")
 
 
 if __name__ == "__main__":

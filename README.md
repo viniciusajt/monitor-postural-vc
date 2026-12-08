@@ -28,6 +28,10 @@ Na primeira execução o modelo `pose_landmarker_lite.task` é baixado automatic
 | `m` | ligar / desligar o som |
 | `q` | sair |
 
+## Registro da sessão
+
+Cada execução gera um arquivo em `sessoes/sessao_AAAA-MM-DD_HH-MM-SS.txt` com o horário de início, cada mudança de estado (postura OK, má postura, alerta, correção, usuário ausente) com os desvios medidos naquele momento, e um resumo no fim: duração, tempo em cada estado e número de alertas.
+
 ## Métricas
 
 | Métrica | Descrição | Tolerância |
